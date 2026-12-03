@@ -88,6 +88,7 @@ flowchart TB
     t2 --> e2
     t3 --> e3
     t4 --> e4
+    t2 -. "pdfPath" .-> e4
 
     classDef tool fill:#fff2cc,stroke:#bf9000;
     classDef help fill:#f4cccc,stroke:#a61c00;
@@ -102,9 +103,9 @@ flowchart TB
 | MCP Tool | HTTP call | Purpose |
 |----------|-----------|---------|
 | `check_health` | `GET /api/health` | Connectivity/auth check + capability flags (`webSearch`, `imageGeneration`, `videoGeneration`, `tts`) |
-| `generate_classroom` | `POST /api/generate-classroom` | Submit async job; returns `jobId` |
+| `generate_classroom` | `POST /api/generate-classroom` (after `POST /api/parse-pdf` when `pdfPath` is given) | Submit async job; returns `jobId`. Reference text is sent as `pdfContent: { text, images: [] }` |
 | `get_job_status` | `GET /api/generate-classroom/:jobId` | Poll `queued → running → succeeded/failed`; returns `result.url` |
-| `parse_pdf` | `POST /api/parse-pdf` (multipart) | Reads local PDF, uploads as `Blob`, returns parsed text |
+| `parse_pdf` | `POST /api/parse-pdf` (multipart) | Reads local PDF, uploads as `Blob`, returns the extracted text (the base64 images in the response are dropped) |
 
 ---
 
@@ -139,19 +140,16 @@ sequenceDiagram
 
     User->>Client: "Teach me quantum physics"
 
-    opt PDF-based lesson
-        Client->>MCP: parse_pdf(filePath)
-        MCP->>API: POST /api/parse-pdf (multipart)
-        API-->>MCP: parsed text
-        MCP-->>Client: pdfContent
-    end
-
     Client->>MCP: check_health()
     MCP->>API: GET /api/health
     API-->>MCP: { capabilities }
     MCP-->>Client: webSearch/image/video/tts flags
 
-    Client->>MCP: generate_classroom(requirement, flags)
+    Client->>MCP: generate_classroom(requirement, flags, pdfPath?)
+    opt PDF-based lesson (pdfPath given)
+        MCP->>API: POST /api/parse-pdf (multipart)
+        API-->>MCP: extracted text
+    end
     MCP->>API: POST /api/generate-classroom
     API-->>MCP: { jobId }
     MCP-->>Client: jobId
