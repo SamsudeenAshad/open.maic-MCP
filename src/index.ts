@@ -32,10 +32,22 @@ interface ApiResult {
 }
 
 async function api(path: string, init: RequestInit = {}): Promise<ApiResult> {
-  const res = await fetch(`${BASE_URL}${path}`, {
-    ...init,
-    headers: { ...authHeaders(), ...(init.headers as Record<string, string> | undefined) },
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${BASE_URL}${path}`, {
+      ...init,
+      headers: { ...authHeaders(), ...(init.headers as Record<string, string> | undefined) },
+    });
+  } catch (err) {
+    // fetch() reports every network failure as "fetch failed"; the reason (DNS, refused
+    // connection, TLS) is only on `cause`, and it is the part the user can act on.
+    const cause = err instanceof Error ? (err.cause as NodeJS.ErrnoException | undefined) : undefined;
+    const reason = cause?.code ?? cause?.message ?? (err instanceof Error ? err.message : String(err));
+    throw new Error(
+      `Could not reach the OpenMAIC server at ${BASE_URL} (${reason}). Check OPENMAIC_BASE_URL and ` +
+        `that this machine can resolve and reach that host.`,
+    );
+  }
   let body: unknown;
   const text = await res.text();
   try {
@@ -64,6 +76,59 @@ function jsonContent(value: unknown) {
 
 function errorContent(message: string) {
   return { content: [{ type: "text" as const, text: message }], isError: true };
+}
+
+interface ParsedPdf {
+  text: string;
+  fileName: string;
+  pageCount?: number;
+  parser?: string;
+  /** Images the server extracted. Only counted: they come back as base64 and are not needed here. */
+  imageCount: number;
+}
+
+type ParsePdfResult = { ok: true; pdf: ParsedPdf } | { ok: false; message: string };
+
+/** The part of the /api/parse-pdf response this server reads. */
+interface ParsePdfResponse {
+  data?: { text?: unknown; images?: unknown; metadata?: Record<string, unknown> };
+}
+
+/** Upload a local PDF to /api/parse-pdf and keep only its text and a few facts about it. */
+async function parsePdfFile(filePath: string, providerId?: string): Promise<ParsePdfResult> {
+  let buffer: Buffer;
+  try {
+    buffer = await readFile(filePath);
+  } catch (err) {
+    return {
+      ok: false,
+      message: `Could not read file ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  const fileName = basename(filePath);
+  const form = new FormData();
+  form.append("pdf", new Blob([new Uint8Array(buffer)], { type: "application/pdf" }), fileName);
+  if (providerId) form.append("providerId", providerId);
+
+  const res = await api("/api/parse-pdf", { method: "POST", body: form });
+  if (!res.ok) return { ok: false, message: describeError(res.status, res.body) };
+
+  const data = (res.body as ParsePdfResponse | null)?.data;
+  if (!data || typeof data.text !== "string") {
+    const got = JSON.stringify(res.body).slice(0, 500);
+    return { ok: false, message: `Unexpected response from /api/parse-pdf: ${got}` };
+  }
+  const { pageCount, parser } = data.metadata ?? {};
+  return {
+    ok: true,
+    pdf: {
+      text: data.text,
+      fileName,
+      ...(typeof pageCount === "number" ? { pageCount } : {}),
+      ...(typeof parser === "string" ? { parser } : {}),
+      imageCount: Array.isArray(data.images) ? data.images.length : 0,
+    },
+  };
 }
 
 const server = new McpServer({
@@ -95,7 +160,7 @@ server.registerTool(
     title: "Generate an AI classroom",
     description:
       "Submit an asynchronous classroom generation job to OpenMAIC. Turns a topic description (and " +
-      "optionally parsed PDF content) into a full interactive lesson with slides, quizzes, and AI " +
+      "optionally a reference PDF) into a full interactive lesson with slides, quizzes, and AI " +
       "teacher/classmate agents. Returns a jobId immediately — generation takes minutes, so poll with " +
       "get_job_status until status is 'succeeded' or 'failed'. Do not submit another job while one is " +
       "still queued or running.",
@@ -106,14 +171,29 @@ server.registerTool(
         .describe(
           'What to teach, e.g. "Create an introductory classroom on quantum mechanics for high school students"',
         ),
+      pdfPath: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          "Absolute path to a reference PDF on the machine running this MCP server. It is parsed on the " +
+            "OpenMAIC server and attached to the job — the preferred way to build a lesson from a PDF.",
+        ),
       pdfContent: z
         .string()
         .optional()
-        .describe("Parsed text content of a reference PDF (from the parse_pdf tool)"),
+        .describe(
+          "Reference text to build the lesson from, when there is no PDF file to point pdfPath at. " +
+            "Ignored if pdfPath is given.",
+        ),
       language: z
-        .enum(["zh-CN", "en-US"])
+        .string()
+        .min(1)
         .optional()
-        .describe('Lesson language. Defaults to "zh-CN" on the server.'),
+        .describe(
+          'Lesson language, e.g. "English", "Sinhala" or "zh-CN". Without it the server infers the ' +
+            "language from the requirement text.",
+        ),
       enableWebSearch: z
         .boolean()
         .optional()
@@ -138,14 +218,41 @@ server.registerTool(
         ),
     },
   },
-  async (input) => {
+  async ({ requirement, pdfPath, pdfContent, language, ...flags }) => {
+    let referenceText = pdfContent;
+    let attachedPdf: { fileName: string; pageCount?: number; textLength: number } | undefined;
+    if (pdfPath) {
+      const parsed = await parsePdfFile(pdfPath);
+      if (!parsed.ok) return errorContent(parsed.message);
+      const { text, fileName, pageCount } = parsed.pdf;
+      if (!text.trim()) {
+        return errorContent(
+          `No text could be extracted from ${pdfPath} — it is probably a scanned PDF without a text ` +
+            `layer. Run OCR on it first, or pass the material as pdfContent.`,
+        );
+      }
+      referenceText = text;
+      attachedPdf = { fileName, ...(pageCount != null ? { pageCount } : {}), textLength: text.length };
+    }
+
+    const body = {
+      ...flags,
+      // Current servers have no `language` field: they infer the teaching language from the
+      // requirement, so it has to be stated there. Older servers read the two legacy codes.
+      requirement: language ? `${requirement}\n\nLesson language: ${language}` : requirement,
+      ...(language === "zh-CN" || language === "en-US" ? { language } : {}),
+      // The server takes an object here; a bare string makes it fail with HTTP 500. It builds the
+      // lesson from the text alone, so the extracted images are not sent.
+      ...(referenceText ? { pdfContent: { text: referenceText, images: [] } } : {}),
+    };
+
     const res = await api("/api/generate-classroom", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(input),
+      body: JSON.stringify(body),
     });
     if (!res.ok) return errorContent(describeError(res.status, res.body));
-    return jsonContent(res.body);
+    return jsonContent(attachedPdf ? { ...(res.body as Record<string, unknown>), attachedPdf } : res.body);
   },
 );
 
@@ -174,9 +281,10 @@ server.registerTool(
   {
     title: "Parse a PDF for classroom generation",
     description:
-      "Upload a local PDF to the OpenMAIC server and get back its parsed text content, suitable for the " +
-      "pdfContent parameter of generate_classroom. Uses the server's default parser unless a providerId " +
-      "is given.",
+      "Upload a local PDF to the OpenMAIC server and get back the text it extracts, to check what a " +
+      "PDF-based lesson would be built from. To generate a classroom from the PDF, pass its path as " +
+      "pdfPath to generate_classroom instead of copying this text. Uses the server's default parser " +
+      "unless a providerId is given.",
     inputSchema: {
       filePath: z.string().min(1).describe("Absolute path to a local PDF file"),
       providerId: z
@@ -186,19 +294,9 @@ server.registerTool(
     },
   },
   async ({ filePath, providerId }) => {
-    let buffer: Buffer;
-    try {
-      buffer = await readFile(filePath);
-    } catch (err) {
-      return errorContent(`Could not read file ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    const form = new FormData();
-    form.append("pdf", new Blob([new Uint8Array(buffer)], { type: "application/pdf" }), basename(filePath));
-    if (providerId) form.append("providerId", providerId);
-
-    const res = await api("/api/parse-pdf", { method: "POST", body: form });
-    if (!res.ok) return errorContent(describeError(res.status, res.body));
-    return jsonContent(res.body);
+    const parsed = await parsePdfFile(filePath, providerId);
+    if (!parsed.ok) return errorContent(parsed.message);
+    return jsonContent(parsed.pdf);
   },
 );
 
